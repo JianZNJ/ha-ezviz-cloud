@@ -17,8 +17,17 @@ from .api import (
     EzvizCloudAuthError,
     EzvizCloudError,
     EzvizCloudMfaRequired,
+    EzvizCloudMfaSendFailed,
 )
-from .const import CONF_ACCOUNT, CONF_PASSWORD, CONF_SERIAL, CONF_TOKEN, DOMAIN
+from .const import (
+    CONF_ACCOUNT,
+    CONF_FEATURE_CODE,
+    CONF_PASSWORD,
+    CONF_SERIAL,
+    CONF_TOKEN,
+    DEFAULT_FEATURE_CODE,
+    DOMAIN,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -89,6 +98,7 @@ class EzvizCloudConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 CONF_PASSWORD: data[CONF_PASSWORD],
                 CONF_SERIAL: data[CONF_SERIAL],
                 CONF_TOKEN: api.token,
+                CONF_FEATURE_CODE: DEFAULT_FEATURE_CODE,
             },
         )
 
@@ -102,6 +112,8 @@ class EzvizCloudConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             except ValueError:
                 errors["base"] = "invalid_token"
 
+            if not token and not (user_input.get(CONF_PASSWORD) or "").strip():
+                errors["base"] = "password_required"
             if not errors:
                 api = EzvizCloudApi(
                     user_input[CONF_ACCOUNT],
@@ -109,6 +121,7 @@ class EzvizCloudConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     user_input[CONF_SERIAL],
                     token=token,
                     allow_password_login=True,
+                    feature_code=DEFAULT_FEATURE_CODE,
                 )
                 try:
                     if token:
@@ -120,6 +133,9 @@ class EzvizCloudConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     self._pending = user_input
                     self._sms_failed = not await self._send_sms(api)
                     return await self.async_step_mfa()
+                except EzvizCloudMfaSendFailed as err:
+                    _LOGGER.warning("短信验证码发送失败: %s", err)
+                    errors["base"] = "sms_limit"
                 except EzvizCloudAuthError as err:
                     _LOGGER.warning("登录失败: %s", err)
                     errors["base"] = "auth"
@@ -187,11 +203,15 @@ class EzvizCloudConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             password = (user_input.get(CONF_PASSWORD) or "").strip() or entry.data.get(
                 CONF_PASSWORD
             )
+            self._reauth_password = password
             token = None
             try:
                 token = self._parse_token(user_input.get(CONF_TOKEN))
             except ValueError:
                 errors["base"] = "invalid_token"
+
+            if not token and not password:
+                errors["base"] = "password_required"
 
             if not errors:
                 api = EzvizCloudApi(
@@ -200,6 +220,7 @@ class EzvizCloudConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     entry.data[CONF_SERIAL],
                     token=token,
                     allow_password_login=True,
+                    feature_code=entry.data.get(CONF_FEATURE_CODE, DEFAULT_FEATURE_CODE),
                 )
                 try:
                     if token:
@@ -215,6 +236,9 @@ class EzvizCloudConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     }
                     self._sms_failed = not await self._send_sms(api)
                     return await self.async_step_mfa()
+                except EzvizCloudMfaSendFailed as err:
+                    _LOGGER.warning("短信验证码发送失败: %s", err)
+                    errors["base"] = "sms_limit"
                 except EzvizCloudAuthError as err:
                     _LOGGER.warning("重新认证失败: %s", err)
                     errors["base"] = "auth"
@@ -234,7 +258,12 @@ class EzvizCloudConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def _finish_reauth(self, api: EzvizCloudApi) -> FlowResult:
         entry = self._reauth_entry
         assert entry is not None
-        self.hass.config_entries.async_update_entry(
-            entry, data={**entry.data, CONF_TOKEN: api.token}
-        )
+        new_data = {
+            **entry.data,
+            CONF_TOKEN: api.token,
+            CONF_FEATURE_CODE: entry.data.get(CONF_FEATURE_CODE, DEFAULT_FEATURE_CODE),
+        }
+        if getattr(self, "_reauth_password", None):
+            new_data[CONF_PASSWORD] = self._reauth_password
+        self.hass.config_entries.async_update_entry(entry, data=new_data)
         return self.async_abort(reason="reauth_successful")

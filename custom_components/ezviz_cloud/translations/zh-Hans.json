@@ -20,7 +20,7 @@
       },
       "reauth_confirm": {
         "title": "重新认证 EZVIZ",
-        "description": "账号 {account} 的云端会话已失效。填密码走一次短信验证，或直接粘贴 token JSON 跳过短信。",
+        "description": "账号 {account} 的云端会话已失效。填密码走一次短信验证，或直接粘贴 token JSON 跳过短信。（密码必填，token 与密码至少填一个）",
         "data": {
           "password": "密码（留空则沿用已保存的）",
           "token": "token JSON（可选，优先于密码）"
@@ -32,7 +32,9 @@
       "cannot_connect": "连不上萤石服务器",
       "invalid_mfa": "验证码不对或已过期",
       "invalid_token": "token JSON 格式不对",
-      "sms_failed": "短信发送失败（多为发送过于频繁），请等 1 分钟返回上一步重试"
+      "sms_failed": "短信发送失败（多为发送过于频繁），请等 1 分钟返回上一步重试",
+      "password_required": "请输入密码，或粘贴 token JSON",
+      "sms_limit": "萤石短信验证码次数已超限（1450），今天无法再发；请改用「粘贴 token」或等额度恢复后再试"
     },
     "abort": {
       "already_configured": "该设备已经配置过了",

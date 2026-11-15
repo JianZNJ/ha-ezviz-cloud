@@ -12,9 +12,17 @@ import traceback
 from typing import Any
 
 from .pyezvizapi import EzvizClient
+from .pyezvizapi import client as _pzv_client
+from .pyezvizapi import constants as _pzv_constants
 from .pyezvizapi.exceptions import EzvizAuthVerificationCode, PyEzvizError
 
-from .const import API_HOST, PRIVACY_CHANNEL, PRIVACY_SWITCH_TYPE
+from .const import (
+    API_HOST,
+    CONF_FEATURE_CODE,
+    DEFAULT_FEATURE_CODE,
+    PRIVACY_CHANNEL,
+    PRIVACY_SWITCH_TYPE,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -25,6 +33,10 @@ class EzvizCloudError(Exception):
 
 class EzvizCloudAuthError(EzvizCloudError):
     """Wrong credentials / login rejected."""
+
+
+class EzvizCloudMfaSendFailed(EzvizCloudError):
+    """短信验证码发不出去（多为萤石侧 1450 次数限制）。"""
 
 
 class EzvizCloudReauthRequired(EzvizCloudAuthError):
@@ -39,6 +51,18 @@ class EzvizCloudMfaRequired(EzvizCloudError):
         self.client = client
 
 
+def _bind_feature_code(code: str | None) -> None:
+    """把进程级 featureCode 固定为账号已绑定的终端指纹（防换机触发短信验证）。"""
+    if not code:
+        return
+    _pzv_client.FEATURE_CODE = code
+    _pzv_constants.FEATURE_CODE = code
+    try:
+        _pzv_constants.REQUEST_HEADER["featureCode"] = code
+    except Exception:  # pragma: no cover
+        pass
+
+
 class EzvizCloudApi:
     """Blocking API — call through hass.async_add_executor_job."""
 
@@ -49,8 +73,11 @@ class EzvizCloudApi:
         serial: str,
         token: dict[str, Any] | None = None,
         allow_password_login: bool = False,
+        feature_code: str | None = None,
     ) -> None:
         self.account = account
+        self.feature_code = feature_code or DEFAULT_FEATURE_CODE
+        _bind_feature_code(self.feature_code)
         self.serial = serial
         # 后台绝不允许触发密码登录：萤石对密码登录一律回 MFA，每次尝试都会真的
         # 给账号发一条短信。只有 config_flow（用户在场）才把密码交给客户端。
@@ -62,6 +89,7 @@ class EzvizCloudApi:
         # 密码登录兜底节流：萤石 /apigateway/login 常年 500 时，会话只能靠
         # 重新密码登录续命；限 1 次/6 小时，避免 MFA 触发短信轰炸。
         self._last_password_login = 0.0
+        self._mfa_client: EzvizClient | None = None
         # 会话被云端续期后 token 会变（rf_session_id 轮换）。回调把新 token 写回
         # config entry，否则 HA 重启后拿旧 rf_session_id 续期必然 500。
         self.on_token_update = None
@@ -89,7 +117,14 @@ class EzvizCloudApi:
         return self._token or {}
 
     def login(self, sms_code: str | None = None) -> None:
-        """Full login. Raises EzvizCloudMfaRequired when a code is needed."""
+        """Full login. Raises EzvizCloudMfaRequired when a code is needed.
+
+        只有在 config_flow（用户在场）里才会带密码；此时必须用带密码的临时
+        客户端登录，否则 pyezvizapi 会报 "Login with account and password required"。
+        """
+        if self._password:
+            self._login_with_password(sms_code)
+            return
         cl = self.client()
         try:
             cl.login(sms_code=sms_code)
@@ -98,7 +133,28 @@ class EzvizCloudApi:
         except (PyEzvizError, ValueError) as err:
             _LOGGER.debug("login failed:\n%s", traceback.format_exc())
             raise EzvizCloudAuthError(str(err)) from err
-        pass
+
+    def _login_with_password(self, sms_code: str | None = None) -> None:
+        """密码登录（会用短信二次验证）。成功后换回不带密码的客户端。"""
+        cl = self._mfa_client
+        if cl is None:
+            cl = EzvizClient(self.account, self._password, url=API_HOST)
+        try:
+            cl.login(sms_code=sms_code)
+        except EzvizAuthVerificationCode as err:
+            # 留住这个客户端，下一步输入验证码时继续用它
+            self._mfa_client = cl
+            raise EzvizCloudMfaRequired(cl) from err
+        except (PyEzvizError, ValueError) as err:
+            _LOGGER.debug("password login failed:\n%s", traceback.format_exc())
+            msg = str(err)
+            if "MFA code" in msg or "1450" in msg:
+                raise EzvizCloudMfaSendFailed(msg) from err
+            raise EzvizCloudAuthError(msg) from err
+        self._mfa_client = None
+        tok = dict(getattr(cl, "_token", {}) or {})
+        self._client = EzvizClient(self.account, None, url=API_HOST, token=tok)
+        self._token = self.token or tok
 
     def validate(self) -> None:
         """Check that the saved token still works, without a fresh login."""
